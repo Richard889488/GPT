@@ -1,1 +1,371 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AR 射擊對戰樣品</title>
+    <link rel="stylesheet" href="thecss.css" />
+  </head>
+  <body>
+    <header>
+      <h1>AR 射擊對戰樣品</h1>
+      <p>
+        使用手機或平板相機觀看周遭環境，並透過局域網伺服器與隊友/對手
+        對戰。每名玩家擁有 <strong>5</strong> 滴血，被其他玩家拍照即扣血，
+        擊落隨機出現的 AR 敵人可補血。
+      </p>
+    </header>
 
+    <section class="connection">
+      <h2>連線設定</h2>
+      <form id="connect-form">
+        <label>
+          玩家暱稱
+          <input type="text" id="player-name" required placeholder="Player" />
+        </label>
+        <label>
+          WebSocket 伺服器位址
+          <input
+            type="text"
+            id="server-url"
+            required
+            value="ws://192.168.0.100:8080"
+          />
+        </label>
+        <button type="submit" id="connect-button">連線</button>
+        <button type="button" id="disconnect-button" disabled>斷線</button>
+      </form>
+      <p class="hint">
+        可使用 Node.js、Python 或任意平台架設 WebSocket 伺服器；範例協定
+        請見頁面底部開發備註。
+      </p>
+    </section>
+
+    <main>
+      <section class="camera-panel">
+        <h2>即時畫面</h2>
+        <div class="camera-container">
+          <video id="camera-stream" autoplay playsinline muted></video>
+          <div id="overlay-layer"></div>
+          <div id="crosshair"></div>
+        </div>
+        <div class="controls">
+          <button id="spawn-enemy" type="button">強制刷新敵人</button>
+          <button id="shoot-button" type="button" disabled>拍照射擊</button>
+          <span id="ammo-status">準備中…</span>
+        </div>
+        <canvas id="snapshot-canvas" width="640" height="480" hidden></canvas>
+        <div class="snapshot-preview" id="snapshot-preview"></div>
+      </section>
+
+      <section class="hud">
+        <h2>戰況資訊</h2>
+        <div class="health">
+          <span>血量</span>
+          <meter id="health-meter" min="0" max="5" low="2" high="4"></meter>
+          <span id="health-value">-</span>
+        </div>
+        <div class="players">
+          <h3>玩家狀態</h3>
+          <ul id="player-list"></ul>
+        </div>
+        <div class="log">
+          <h3>戰鬥訊息</h3>
+          <ul id="event-log"></ul>
+        </div>
+      </section>
+    </main>
+
+    <section class="notes">
+      <h2>開發備註</h2>
+      <p>
+        此頁面示範 AR 射擊對戰的前端雛型，負責：<br />
+        1. 使用裝置鏡頭擷取畫面並顯示在背景。<br />
+        2. 用半透明浮層顯示可點擊的 AR 敵人。<br />
+        3. 拍照射擊後傳送事件給伺服器，並顯示拍攝到的快照。<br />
+        4. 維持玩家血量 5 滴的 HUD 與戰鬥紀錄。<br />
+      </p>
+      <p>
+        伺服器需對應以下訊息格式 (JSON)：
+      </p>
+      <ul>
+        <li>
+          <code>{"type":"join","name":"玩家名"}</code>：玩家加入。
+        </li>
+        <li>
+          <code>{"type":"fire","target":"玩家ID","image":"dataURL"}</code
+          >：向其他玩家開火。
+        </li>
+        <li>
+          <code>{"type":"hit","target":"玩家ID","from":"玩家ID","hp":4}</code
+          >：伺服器廣播被擊中後的血量。
+        </li>
+        <li>
+          <code>{"type":"state","players":[...]}</code>：同步所有玩家資訊。
+        </li>
+      </ul>
+      <p>
+        可配合 WebRTC、Socket.IO 或任意局域網傳輸層，伺服器邏輯負責扣血、
+        判定死亡與復活。本頁面只實作前端 UI 與事件。
+      </p>
+    </section>
+
+    <template id="enemy-template">
+      <div class="enemy" data-id="">
+        <span class="enemy-icon">👾</span>
+        <span class="enemy-label">+1 HP</span>
+      </div>
+    </template>
+
+    <script type="module">
+      const cameraStream = document.getElementById('camera-stream');
+      const overlayLayer = document.getElementById('overlay-layer');
+      const crosshair = document.getElementById('crosshair');
+      const spawnEnemyButton = document.getElementById('spawn-enemy');
+      const shootButton = document.getElementById('shoot-button');
+      const ammoStatus = document.getElementById('ammo-status');
+      const snapshotCanvas = document.getElementById('snapshot-canvas');
+      const snapshotPreview = document.getElementById('snapshot-preview');
+      const healthMeter = document.getElementById('health-meter');
+      const healthValue = document.getElementById('health-value');
+      const playerList = document.getElementById('player-list');
+      const eventLog = document.getElementById('event-log');
+      const connectForm = document.getElementById('connect-form');
+      const serverUrlInput = document.getElementById('server-url');
+      const playerNameInput = document.getElementById('player-name');
+      const connectButton = document.getElementById('connect-button');
+      const disconnectButton = document.getElementById('disconnect-button');
+
+      const ENEMY_LIFETIME = 12000;
+      const ENEMY_SPAWN_INTERVAL = 15000;
+      const MAX_HP = 5;
+
+      let ws = null;
+      let playerId = null;
+      let health = MAX_HP;
+      let autoSpawnTimer = null;
+
+      async function initCamera() {
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: 'environment' },
+            audio: false,
+          });
+          cameraStream.srcObject = stream;
+          shootButton.disabled = false;
+          ammoStatus.textContent = '可射擊';
+        } catch (err) {
+          console.error(err);
+          ammoStatus.textContent = '⚠️ 無法開啟鏡頭';
+          logEvent('系統', '無法存取相機：' + err.message);
+        }
+      }
+
+      function updateHealth(value) {
+        health = Math.max(0, Math.min(MAX_HP, value));
+        healthMeter.value = health;
+        healthValue.textContent = `${health} / ${MAX_HP}`;
+        healthMeter.classList.toggle('danger', health <= 1);
+      }
+
+      function logEvent(source, message) {
+        const item = document.createElement('li');
+        item.innerHTML = `<strong>${source}：</strong> ${message}`;
+        eventLog.prepend(item);
+        while (eventLog.childElementCount > 10) {
+          eventLog.removeChild(eventLog.lastChild);
+        }
+      }
+
+      function connect() {
+        if (ws) {
+          ws.close();
+        }
+        const url = serverUrlInput.value.trim();
+        if (!url) {
+          return;
+        }
+        ws = new WebSocket(url);
+        ws.addEventListener('open', () => {
+          logEvent('系統', '已連線伺服器');
+          connectButton.disabled = true;
+          disconnectButton.disabled = false;
+          ws.send(
+            JSON.stringify({
+              type: 'join',
+              name: playerNameInput.value.trim() || 'Player',
+            }),
+          );
+        });
+        ws.addEventListener('message', (event) => {
+          try {
+            const payload = JSON.parse(event.data);
+            handleServerMessage(payload);
+          } catch (err) {
+            console.error('無法解析伺服器訊息', err);
+          }
+        });
+        ws.addEventListener('close', () => {
+          logEvent('系統', '與伺服器斷線');
+          connectButton.disabled = false;
+          disconnectButton.disabled = true;
+          playerId = null;
+          updatePlayerList([]);
+        });
+        ws.addEventListener('error', () => {
+          logEvent('系統', '連線錯誤，請確認伺服器');
+        });
+      }
+
+      function disconnect() {
+        if (ws) {
+          ws.close();
+          ws = null;
+        }
+      }
+
+      function handleServerMessage(data) {
+        switch (data.type) {
+          case 'welcome':
+            playerId = data.id;
+            updateHealth(data.hp ?? MAX_HP);
+            logEvent('伺服器', `歡迎加入戰場，玩家 ID：${playerId}`);
+            break;
+          case 'state':
+            updatePlayerList(data.players || []);
+            break;
+          case 'hit':
+            if (data.target === playerId) {
+              updateHealth(data.hp);
+              logEvent(
+                data.from,
+                `擊中你！剩餘血量 ${data.hp} / ${MAX_HP}`,
+              );
+            } else {
+              logEvent(
+                data.from,
+                `擊中 ${data.target}，對方剩餘 ${data.hp} / ${MAX_HP}`,
+              );
+            }
+            break;
+          case 'revive':
+            if (data.id === playerId) {
+              updateHealth(MAX_HP);
+              logEvent('伺服器', '你已復活，血量回滿。');
+            }
+            break;
+          default:
+            logEvent('伺服器', '收到訊息：' + JSON.stringify(data));
+        }
+      }
+
+      function updatePlayerList(players) {
+        playerList.innerHTML = '';
+        players.forEach((player) => {
+          const li = document.createElement('li');
+          li.className = player.id === playerId ? 'me' : '';
+          li.innerHTML = `
+            <span class="name">${player.name}</span>
+            <span class="hp">${player.hp} / ${MAX_HP}</span>
+          `;
+          playerList.appendChild(li);
+        });
+      }
+
+      function spawnEnemy() {
+        const template = document.getElementById('enemy-template');
+        const enemy = template.content.firstElementChild.cloneNode(true);
+        const enemyId = `enemy-${Date.now()}`;
+        enemy.dataset.id = enemyId;
+        enemy.style.left = `${Math.random() * 70 + 10}%`;
+        enemy.style.top = `${Math.random() * 60 + 20}%`;
+        overlayLayer.appendChild(enemy);
+
+        const timeout = setTimeout(() => {
+          enemy.remove();
+        }, ENEMY_LIFETIME);
+
+        enemy.addEventListener('click', () => {
+          clearTimeout(timeout);
+          enemy.remove();
+          rewardHealth();
+        });
+      }
+
+      function rewardHealth() {
+        updateHealth(Math.min(MAX_HP, health + 1));
+        logEvent('系統', '成功擊落 AR 敵人，血量 +1');
+        if (ws) {
+          ws.send(
+            JSON.stringify({
+              type: 'bonus',
+              id: playerId,
+              hp: health,
+            }),
+          );
+        }
+      }
+
+      function startEnemySpawner() {
+        if (autoSpawnTimer) {
+          clearInterval(autoSpawnTimer);
+        }
+        autoSpawnTimer = setInterval(spawnEnemy, ENEMY_SPAWN_INTERVAL);
+      }
+
+      function captureSnapshot() {
+        const video = cameraStream;
+        const canvas = snapshotCanvas;
+        const ctx = canvas.getContext('2d');
+        const { videoWidth, videoHeight } = video;
+        if (!videoWidth || !videoHeight) {
+          return null;
+        }
+        canvas.width = videoWidth;
+        canvas.height = videoHeight;
+        ctx.drawImage(video, 0, 0, videoWidth, videoHeight);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.7);
+        const img = document.createElement('img');
+        img.src = dataUrl;
+        img.alt = '最新射擊快照';
+        snapshotPreview.innerHTML = '';
+        snapshotPreview.appendChild(img);
+        return dataUrl;
+      }
+
+      function sendShot(targetId = 'broadcast') {
+        const imageData = captureSnapshot();
+        if (!imageData) {
+          logEvent('系統', '相機尚未就緒，無法拍照。');
+          return;
+        }
+        logEvent('你', `向 ${targetId} 射擊！`);
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: 'fire',
+              target: targetId,
+              image: imageData,
+            }),
+          );
+        }
+      }
+
+      connectForm.addEventListener('submit', (event) => {
+        event.preventDefault();
+        connect();
+      });
+
+      disconnectButton.addEventListener('click', disconnect);
+      spawnEnemyButton.addEventListener('click', spawnEnemy);
+      shootButton.addEventListener('click', () => sendShot('broadcast'));
+
+      window.addEventListener('load', () => {
+        initCamera();
+        updateHealth(MAX_HP);
+        startEnemySpawner();
+        spawnEnemy();
+      });
+    </script>
+  </body>
+</html>
